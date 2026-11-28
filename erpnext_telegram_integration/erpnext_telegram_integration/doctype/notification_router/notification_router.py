@@ -127,3 +127,12 @@ def _is_external_user(telegram_user_settings_name):
         return 'Customer' in [r.role for r in user.roles]
     
     return False
+
+from frappe.model.document import Document
+
+
+class NotificationRouter(Document):
+	"""Controller class so migrate keeps this DocType (without it, remove_orphan_doctypes deletes the record).
+	The whitelisted API functions above are unchanged."""
+
+	pass

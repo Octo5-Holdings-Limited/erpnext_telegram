@@ -198,3 +198,12 @@ async def _send_welcome_message(bot_token, chat_id):
         )
     finally:
         await bot.shutdown()
+
+from frappe.model.document import Document
+
+
+class TelegramOptin(Document):
+	"""Controller class so migrate keeps this DocType (without it, remove_orphan_doctypes deletes the record).
+	The whitelisted API functions above are unchanged."""
+
+	pass
