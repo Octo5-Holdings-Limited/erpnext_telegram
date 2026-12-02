@@ -16,7 +16,7 @@ class ToObject(object):
         self.__dict__ = json.loads(data)
 
 
-@frappe.whitelist(allow_guest=True)
+# No longer exposed (2026-11-30): it let anyone make the bot message any linked user.
 def send(*args, **kwargs):
     r = frappe.request
     uri = url_fix(r.url.replace("+", " "))

@@ -2,9 +2,13 @@
 import frappe
 from frappe import _
 import binascii
+import hmac
+import re
 import os
 import asyncio
 import telegram
+import requests
+from frappe.utils import add_to_date, get_datetime, now_datetime
 
 
 def _get_current_user():
@@ -152,39 +156,92 @@ async def _send_opt_out_message(bot_token, chat_id):
         await bot.shutdown()
 
 
-@frappe.whitelist(allow_guest=True)
-def handle_telegram_webhook():
-    """Called by Telegram when user messages the bot."""
-    data = frappe.request.get_json()
+# Pairing codes come from get_telegram_deep_link: 40 hex characters, sent by Telegram as "/start <code>".
+PAIRING_MESSAGE = re.compile(r"^/start\s+([0-9a-f]{40})$")
+PAIRING_CODE_HOURS = 24
 
-    if not data or not data.get('message'):
+
+def _bot_token(settings_name=None):
+    if not settings_name:
+        settings_name = frappe.db.get_value('Telegram Settings', {}, 'name', order_by='creation desc')
+    return frappe.db.get_value('Telegram Settings', settings_name, 'telegram_token') if settings_name else None
+
+
+def _reply(bot_token, chat_id, text):
+    if not bot_token:
+        return
+    try:
+        requests.post(
+            f'https://api.telegram.org/bot{bot_token}/sendMessage',
+            json={'chat_id': chat_id, 'text': text},
+            timeout=10,
+        )
+    except Exception:
+        frappe.log_error(title='Telegram webhook reply failed')
+
+
+@frappe.whitelist(allow_guest=True, methods=['POST'])
+def handle_telegram_webhook():
+    """Called by Telegram when someone messages the bot.
+
+    Hardened 2026-11-30: before this, any message without text (a photo, a sticker) or a forged POST
+    matched every already-linked account (their pairing code is blank) and moved one of them to the
+    sender's chat. Now:
+      - when site_config `telegram_webhook_secret` is set (and given to Telegram with setWebhook
+        secret_token), requests without that X-Telegram-Bot-Api-Secret-Token header are refused;
+      - only "/start <40-character code>" from a private chat links an account, and only a code made in
+        the last 24 hours, once;
+      - "/stop" unlinks that chat; anything else gets a short how-to reply and changes nothing.
+    """
+    secret = frappe.conf.get('telegram_webhook_secret')
+    if secret:
+        given = frappe.get_request_header('X-Telegram-Bot-Api-Secret-Token') or ''
+        if not hmac.compare_digest(given, secret):
+            frappe.local.response['http_status_code'] = 403
+            return {'ok': False}
+
+    data = frappe.request.get_json(silent=True) or {}
+    message = data.get('message') or {}
+    chat = message.get('chat') or {}
+    chat_id = chat.get('id')
+    if not chat_id or chat.get('type') != 'private':
+        return {'ok': True}
+    chat_id = str(chat_id)
+    text = (message.get('text') or '').strip()
+
+    match = PAIRING_MESSAGE.match(text)
+    if match:
+        tus = frappe.db.get_value(
+            'Telegram User Settings', {'telegram_token': match.group(1)},
+            ['name', 'telegram_settings', 'modified'], as_dict=True,
+        )
+        if tus and get_datetime(tus.modified) >= add_to_date(now_datetime(), hours=-PAIRING_CODE_HOURS):
+            frappe.db.set_value('Telegram User Settings', tus.name, {
+                'telegram_chat_id': chat_id,
+                'telegram_token': '',
+            })
+            frappe.db.commit()
+            _reply(_bot_token(tus.telegram_settings), chat_id,
+                   'You are now linked. Your OE Manager alerts (tokens, payments, dues, visitors) will arrive here. '
+                   'Send /stop at any time to unlink.')
+        else:
+            _reply(_bot_token(), chat_id,
+                   'This link has expired or has already been used. Open the OE Manager app and choose '
+                   '"Link Telegram" again.')
         return {'ok': True}
 
-    message = data['message']
-    chat_id = message['chat']['id']
-    text = message.get('text', '').strip()
-
-    # Extract token from /start TOKEN
-    token = text.replace('/start ', '').strip() if text.startswith('/start') else text
-
-    # Find matching Telegram User Settings
-    tus_list = frappe.get_all('Telegram User Settings',
-        filters={'telegram_token': token},
-        fields=['name', 'telegram_user', 'telegram_settings'])
-
-    if tus_list:
-        tus = tus_list[0]
-        frappe.db.set_value('Telegram User Settings', tus.name, {
-            'telegram_chat_id': str(chat_id),
-            'telegram_token': ''
-        })
+    if text.lower() == '/stop':
+        linked = frappe.get_all('Telegram User Settings', filters={'telegram_chat_id': chat_id}, pluck='name')
+        for name in linked:
+            frappe.db.set_value('Telegram User Settings', name, 'telegram_chat_id', '')
         frappe.db.commit()
+        _reply(_bot_token(), chat_id,
+               'You have been unlinked and will get no more OE Manager alerts here.' if linked
+               else 'This chat is not linked to an OE Manager account.')
+        return {'ok': True}
 
-        # Send welcome message
-        bot_token = frappe.db.get_value('Telegram Settings', tus.telegram_settings, 'telegram_token')
-        if bot_token:
-            asyncio.run(_send_welcome_message(bot_token, chat_id))
-
+    _reply(_bot_token(), chat_id,
+           'To get your OE Manager alerts here, open the OE Manager app and choose "Link Telegram".')
     return {'ok': True}
 
 

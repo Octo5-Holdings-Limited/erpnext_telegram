@@ -410,21 +410,10 @@ def evaluate_alert(doc, alert, event):
             # except for validate type event.
             doc = frappe.get_doc(doc.doctype, doc.name)
         alert.send(doc)
-    except TemplateError:
-        frappe.throw(
-            _(
-                "Error while evaluating Notification {0}. Please fix your template."
-            ).format(alert)
-        )
     except Exception as e:
-        error_log = frappe.log_error(message=frappe.get_traceback(), title=str(e))
-        frappe.throw(
-            _(
-                "Error in Notification: {}".format(
-                    frappe.utils.get_link_to_form("Error Log", error_log.name)
-                )
-            )
-        )
+        # A Telegram alert must never stop the document it is about (it used to throw, so a Telegram
+        # outage or an unlinked chat failed the Visitor Booking submit). Log it and carry on.
+        frappe.log_error(message=frappe.get_traceback(), title=f"Telegram Notification {alert}: {str(e)[:100]}")
 
 
 def get_context(doc):
